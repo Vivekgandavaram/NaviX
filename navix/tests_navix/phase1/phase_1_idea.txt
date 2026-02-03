@@ -1,0 +1,334 @@
+ ✅ Controller: ESP32 Dev Kit (ESP32-D)
+✅ Motor driver: HW-856 (L293D)
+✅ Sensors: 1× IR + 1× VL53L0X
+❌ No HuskyLens (Phase-1)
+
+
+
+Below is a complete Phase-1 build-ready setup + code.
+
+
+---
+
+🔹 PHASE-1 FINAL SETUP (ESP32-D + HW-856 + IR + VL53)
+
+1️⃣ Pin Mapping (Safe for ESP32)
+
+🔌 Motor Driver → ESP32
+
+IN1 (Left dir) → GPIO 16
+IN2 (Left dir) → GPIO 17
+ENA (Left PWM) → GPIO 25 (PWM)
+
+IN3 (Right dir) → GPIO 18
+IN4 (Right dir) → GPIO 19
+ENB (Right PWM) → GPIO 26 (PWM)
+
+
+---
+
+🔌 IR Sensor
+
+IR OUT → GPIO 4
+IR VCC → 5V
+IR GND → GND
+
+
+---
+
+🔌 VL53L0X (I²C)
+
+VL53 VIN → 5V (or 3.3V if your module requires)
+VL53 GND → GND
+VL53 SDA → GPIO 21
+VL53 SCL → GPIO 22
+
+
+---
+
+🔌 Common Ground (CRITICAL)
+
+ESP32 GND ↔ HW-856 GND ↔ VL53 GND ↔ IR GND
+
+
+---
+
+2️⃣ Phase-1 Behavior (Exactly What This Code Does)
+
+✔ 1-IR oscillation line following
+✔ VL53 obstacle stop
+✔ Simple detour
+✔ Line re-acquire
+✔ Resume following
+
+No junctions.
+No AprilTags.
+No camera.
+
+
+---
+
+3️⃣ Install These Libraries (Arduino IDE)
+
+Adafruit VL53L0X
+
+(Board Manager → ESP32 already installed)
+
+
+---
+
+4️⃣ ✅ FULL PHASE-1 CODE (ESP32-D)
+
+Copy–paste exactly as is:
+
+#include <Wire.h>
+#include "Adafruit_VL53L0X.h"
+
+// ---------------- PIN DEFINITIONS ----------------
+#define IN1 16
+#define IN2 17
+#define ENA 25 // PWM
+
+#define IN3 18
+#define IN4 19
+#define ENB 26 // PWM
+
+#define IR_PIN 4
+
+#define SDA_PIN 21
+#define SCL_PIN 22
+
+// ---------------- CONSTANTS ----------------
+#define BASE_SPEED 120
+#define TURN_SPEED 90
+
+#define OBSTACLE_STOP_DIST 250 // mm
+#define OBSTACLE_CLEAR_DIST 400 // mm
+
+// ---------------- OBJECTS ----------------
+Adafruit_VL53L0X lox = Adafruit_VL53L0X();
+
+// ---------------- STATE MACHINE ----------------
+enum State {
+  FOLLOW_LINE,
+  AVOID_OBSTACLE,
+  SEARCH_LINE
+};
+
+State currentState = FOLLOW_LINE;
+
+// ---------------- PWM CHANNELS ----------------
+const int pwmChannelA = 0;
+const int pwmChannelB = 1;
+const int pwmFreq = 1000;
+const int pwmResolution = 8;
+
+// ---------------- SETUP ----------------
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT);
+  pinMode(IN4, OUTPUT);
+  pinMode(IR_PIN, INPUT);
+
+  ledcSetup(pwmChannelA, pwmFreq, pwmResolution);
+  ledcSetup(pwmChannelB, pwmFreq, pwmResolution);
+
+  ledcAttachPin(ENA, pwmChannelA);
+  ledcAttachPin(ENB, pwmChannelB);
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+
+  if (!lox.begin()) {
+    Serial.println("❌ VL53L0X not detected");
+    while (1);
+  }
+
+  Serial.println("✅ Phase-1 Robot Ready");
+}
+
+// ---------------- MOTOR CONTROL ----------------
+void setLeftMotor(int speed, bool forward) {
+  digitalWrite(IN1, forward ? HIGH : LOW);
+  digitalWrite(IN2, forward ? LOW : HIGH);
+  ledcWrite(pwmChannelA, constrain(speed, 0, 255));
+}
+
+void setRightMotor(int speed, bool forward) {
+  digitalWrite(IN3, forward ? HIGH : LOW);
+  digitalWrite(IN4, forward ? LOW : HIGH);
+  ledcWrite(pwmChannelB, constrain(speed, 0, 255));
+}
+
+void stopMotors() {
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW);
+  digitalWrite(IN4, LOW);
+  ledcWrite(pwmChannelA, 0);
+  ledcWrite(pwmChannelB, 0);
+}
+
+// ---------------- VL53 READ ----------------
+int readDistance() {
+  VL53L0X_RangingMeasurementData_t measure;
+  lox.rangingTest(&measure, false);
+
+  if (measure.RangeStatus != 4) {
+    return measure.RangeMilliMeter;
+  } else {
+    return 9999;
+  }
+}
+
+// ---------------- LOOP ----------------
+void loop() {
+  int irValue = digitalRead(IR_PIN);
+  int distance = readDistance();
+
+  Serial.print("IR: ");
+  Serial.print(irValue);
+  Serial.print(" Distance: ");
+  Serial.println(distance);
+
+  switch (currentState) {
+
+    // ---------- FOLLOW LINE ----------
+    case FOLLOW_LINE:
+
+      if (distance < OBSTACLE_STOP_DIST) {
+        stopMotors();
+        delay(200);
+        currentState = AVOID_OBSTACLE;
+        break;
+      }
+
+      // 1-IR oscillation logic
+      if (irValue == LOW) { // BLACK detected (may need invert)
+        setLeftMotor(BASE_SPEED - 30, true);
+        setRightMotor(BASE_SPEED + 30, true);
+      } else { // WHITE detected
+        setLeftMotor(BASE_SPEED + 30, true);
+        setRightMotor(BASE_SPEED - 30, true);
+      }
+
+      break;
+
+    // ---------- AVOID OBSTACLE ----------
+    case AVOID_OBSTACLE:
+
+      stopMotors();
+      delay(300);
+
+      // Turn LEFT
+      setLeftMotor(TURN_SPEED, false);
+      setRightMotor(TURN_SPEED, true);
+      delay(300);
+
+      stopMotors();
+      delay(200);
+
+      distance = readDistance();
+
+      if (distance > OBSTACLE_CLEAR_DIST) {
+        // Go forward
+        setLeftMotor(BASE_SPEED, true);
+        setRightMotor(BASE_SPEED, true);
+        delay(500);
+      } else {
+        // Turn RIGHT more
+        setLeftMotor(TURN_SPEED, true);
+        setRightMotor(TURN_SPEED, false);
+        delay(600);
+
+        setLeftMotor(BASE_SPEED, true);
+        setRightMotor(BASE_SPEED, true);
+        delay(500);
+      }
+
+      stopMotors();
+      delay(200);
+
+      currentState = SEARCH_LINE;
+      break;
+
+    // ---------- SEARCH LINE ----------
+    case SEARCH_LINE:
+
+      // Rotate slowly left
+      setLeftMotor(TURN_SPEED, false);
+      setRightMotor(TURN_SPEED, true);
+
+      if (digitalRead(IR_PIN) == LOW) { // BLACK found
+        stopMotors();
+        delay(200);
+        currentState = FOLLOW_LINE;
+      }
+
+      break;
+  }
+}
+
+
+---
+
+5️⃣ Very Important Calibrations
+
+🔧 IR polarity
+
+If your IR gives:
+
+BLACK = HIGH
+
+WHITE = LOW
+
+
+Then invert this line in code:
+
+if (irValue == LOW) // change LOW → HIGH
+
+
+---
+
+🔧 Motor direction
+
+If robot goes backward:
+
+Swap any ONE motor’s two wires
+OR swap IN1/IN2 logic in code.
+
+
+---
+
+🔧 Speed tuning
+
+If zig-zag is violent:
+
+BASE_SPEED = 100
+TURN_SPEED = 80
+
+
+---
+
+6️⃣ Phase-1 PASS Criteria
+
+You must see:
+
+✔ Smooth line following
+✔ Stops ≥20–25 cm before obstacle
+✔ Never crashes
+✔ Re-finds line after detour
+
+
+---
+
+7️⃣ What NOT to Do Yet
+
+❌ Don’t add HuskyLens
+❌ Don’t add AprilTags
+❌ Don’t add junction logic
+
+
+
